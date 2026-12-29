@@ -246,7 +246,7 @@
 <div class="wrap entry" id="entry" hidden>
   <div class="big-emoji" aria-hidden="true">🎆</div>
   <h1>Bingo de Nochevieja</h1>
-  <p class="hint">Escribe nueve cosas que crees que van a pasar esta noche y márcalas cuando ocurran. Para entrar necesitas el código de sala del enlace que te hayan pasado.</p>
+  <p class="hint">Escribe nueve cosas que crees que van a pasar esta noche y márcalas cuando ocurran. Para entrar necesitas el código de sala del enlace que te hayan pasado; si ya jugaste en este navegador, al entrar recuperarás tu cartón.</p>
   <div class="card">
     <label class="field" for="roomInput">Código de sala</label>
     <input type="text" id="roomInput" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Pega o escribe el código" />
@@ -330,17 +330,40 @@
   }
 
   function boot(){
-  /* ---------- Identidad y borrador en el fragmento de la URL ----------
-     Sin almacenamiento del navegador: quién eres (p=) y tu borrador (d=)
-     viajan en el propio enlace, tras el #. Volver desde ese mismo enlace
-     (marcador, historial, pestaña restaurada) recupera tu cartón; entrar
-     solo con el código de sala crea un jugador nuevo. El botón 🔗 copia
-     únicamente el código de sala, nunca tu enlace personal. */
+  /* ---------- Identidad y borrador: navegador + enlace personal ----------
+     Quién eres (playerId por sala) y tu borrador se guardan en el
+     localStorage de este navegador, así que cerrar la pestaña y volver
+     por el enlace de invitación, en el mismo móvil y navegador, recupera
+     tu cartón automáticamente. El fragmento p=/d= sigue como respaldo
+     para cambiar de móvil y ambos se sincronizan: si el fragmento trae
+     identidad, manda ella y se guarda en el navegador; si no, se usa la
+     guardada y se refleja en el fragmento. El código de administrador
+     (a=) nunca se guarda en el navegador ni se añade a quien no lo traiga
+     ya en su enlace. El botón 🔗 de arriba copia solo el código de sala
+     para invitar; «Copiar mi enlace» copia tu enlace personal, que no
+     hay que pasar a nadie. */
   function newId(){
     if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
     return "p-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2,12);
   }
-  var playerId = /^[A-Za-z0-9-]{8,64}$/.test(params.player) ? params.player : newId();
+  var STORE_KEY = "bingo-nochevieja:" + ROOM;
+  function readStored(){
+    try {
+      var raw = window.localStorage.getItem(STORE_KEY);
+      if (!raw) return null;
+      var s = JSON.parse(raw);
+      if (!s || !/^[A-Za-z0-9-]{8,64}$/.test(s.playerId || "")) return null;
+      var d = { name:"", cells:["","","","","","","","",""] };
+      if (s.draft && typeof s.draft.name === "string" && Array.isArray(s.draft.cells)){
+        d.name = s.draft.name.slice(0,24);
+        for (var i=0;i<9;i++) d.cells[i] = String(s.draft.cells[i] || "").slice(0,60);
+      }
+      return { playerId:s.playerId, draft:d };
+    } catch(e){ return null; }
+  }
+  var stored = readStored();
+  var fragmentPlayer = /^[A-Za-z0-9-]{8,64}$/.test(params.player) ? params.player : "";
+  var playerId = fragmentPlayer || (stored && stored.playerId) || newId();
 
   function encodeDraft(d){
     if (!d.name && d.cells.every(function(c){ return !c; })) return "";
@@ -367,9 +390,21 @@
       return d;
     } catch(e){ return null; }
   }
+  /* El borrador del fragmento manda si viene; si no, el guardado en este
+     navegador, pero solo si es del mismo jugador (abrir el enlace
+     personal de otra persona no debe heredar tu borrador). */
   var draft = decodeDraft(params.draft) ||
+              (stored && stored.playerId === playerId ? stored.draft : null) ||
               { name:"", cells:["","","","","","","","",""] };
 
+  function persistLocal(){
+    try {
+      window.localStorage.setItem(STORE_KEY, JSON.stringify({
+        playerId: playerId,
+        draft: { name: draft.name, cells: draft.cells }
+      }));
+    } catch(e){ /* sin almacenamiento disponible queda el enlace personal */ }
+  }
   function syncHash(){
     var parts = ["r=" + encodeURIComponent(ROOM)];
     if (ADMIN) parts.push("a=" + encodeURIComponent(ADMIN));
@@ -377,16 +412,18 @@
     var d = encodeDraft(draft);
     if (d) parts.push("d=" + d);
     try { history.replaceState(null, "", "#" + parts.join("&")); } catch(e){}
+    persistLocal(); // fragmento y navegador siempre con la misma identidad
   }
   var syncTimer = null;
   function saveDraft(){
+    persistLocal(); // al instante, por si se cierra la pestaña tecleando
     clearTimeout(syncTimer);
     syncTimer = setTimeout(syncHash, 350);
   }
   document.addEventListener("visibilitychange", function(){
     if (document.hidden){ clearTimeout(syncTimer); syncHash(); }
   });
-  syncHash(); // el enlace ya lleva tu identidad desde el primer momento
+  syncHash(); // guarda la identidad del fragmento, o refleja la del navegador
 
   window.addEventListener("hashchange", function(){
     var p = parseHash();
@@ -466,21 +503,50 @@
     });
   });
 
-  /* ---------- Copiar código de sala para invitar (sin código admin) ---------- */
-  $("copyBtn").addEventListener("click", function(){
-    function done(){ toast("🔗 Código de sala copiado, pásalo a quien quieras"); }
+  /* ---------- Copiar: código de sala para invitar y enlace personal ---------- */
+  function copyText(text, doneMsg, failMsg){
+    function done(){ toast(doneMsg); }
     if (navigator.clipboard && navigator.clipboard.writeText){
-      navigator.clipboard.writeText(ROOM).then(done, function(){ fallback(); });
+      navigator.clipboard.writeText(text).then(done, function(){ fallback(); });
     } else fallback();
     function fallback(){
       var ta = document.createElement("textarea");
-      ta.value = ROOM; ta.style.position = "fixed"; ta.style.opacity = "0";
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
       document.body.appendChild(ta); ta.select();
       try { document.execCommand("copy"); done(); }
-      catch(e){ toast("El código de sala es: " + ROOM); }
+      catch(e){ toast(failMsg); }
       ta.remove();
     }
+  }
+  /* Invitar: solo el código de sala, nunca tu identidad ni el código admin. */
+  $("copyBtn").addEventListener("click", function(){
+    copyText(ROOM, "🔗 Código de sala copiado, pásalo a quien quieras",
+             "El código de sala es: " + ROOM);
   });
+  /* Enlace personal completo, para entrar como tú desde otro móvil. Lleva
+     p= (y el borrador d= si lo hay); a= solo si ya venía en tu enlace
+     (ADMIN), nunca se añade a quien no lo tenga. Apunta a la página
+     publicada, así funciona lo copies desde donde lo copies. */
+  var PERSONAL_BASE = "https://juliogz.github.io/bingo-nochevieja/";
+  function personalLink(){
+    syncHash(); // identidad y borrador al día en fragmento y navegador
+    var parts = ["r=" + encodeURIComponent(ROOM)];
+    if (ADMIN) parts.push("a=" + encodeURIComponent(ADMIN));
+    parts.push("p=" + encodeURIComponent(playerId));
+    var d = encodeDraft(draft);
+    if (d) parts.push("d=" + d);
+    return PERSONAL_BASE + "#" + parts.join("&");
+  }
+  function copyLinkButton(){
+    var b = el("button","ghost","🔗 Copiar mi enlace");
+    b.type = "button";
+    b.addEventListener("click", function(){
+      copyText(personalLink(),
+        "🔗 Enlace personal copiado: guárdalo para entrar desde otro móvil",
+        "No se ha podido copiar tu enlace personal.");
+    });
+    return b;
+  }
 
   /* ---------- Cabecera / presencia ---------- */
   function renderStatus(){
@@ -504,7 +570,7 @@
       n.classList.toggle("show", off && !DEMO);
       if (!n.dataset.orig) n.dataset.orig = n.textContent;
       n.textContent = (!mqttConnected && Date.now() - bootAt > 12000)
-        ? "No se ha podido conectar con el intermediario de la partida. Revisa tu conexión a internet; si estás viendo esto dentro de la app de Muse, abre el enlace público de esta página en el navegador del móvil, donde la conexión no está limitada. Tu borrador queda guardado en el enlace de esta página mientras tanto."
+        ? "No se ha podido conectar con el intermediario de la partida. Revisa tu conexión a internet; si estás viendo esto dentro de la app de Muse, abre el enlace público de esta página en el navegador del móvil, donde la conexión no está limitada. Tu borrador queda guardado en este navegador mientras tanto."
         : n.dataset.orig;
     });
     $("playersCount").textContent = players.size ? "(" + players.size + ")" : "";
@@ -553,7 +619,7 @@
     card.appendChild(grid);
 
     var err = el("p","error"); err.id = "formError"; card.appendChild(err);
-    var off = el("p","offline-note","El ESP32 no está en línea ahora mismo. Puedes escribir tu cartón y el borrador se guardará en el enlace de esta página, pero para cerrarlo hace falta que vuelva la conexión.");
+    var off = el("p","offline-note","El ESP32 no está en línea ahora mismo. Puedes escribir tu cartón y el borrador se guardará en este navegador, pero para cerrarlo hace falta que vuelva la conexión.");
     card.appendChild(off);
 
     var btn = el("button","primary","🔒 Cerrar cartón");
@@ -577,7 +643,8 @@
         });
     });
     card.appendChild(btn);
-    card.appendChild(el("p","cell-note","Tu identidad va en el enlace de esta página: guárdalo en favoritos y vuelve siempre desde él para recuperar tu cartón. No lo pases a nadie —quien lo abra serás tú—; para invitar usa el botón 🔗, que copia solo el código de sala."));
+    card.appendChild(copyLinkButton());
+    card.appendChild(el("p","cell-note","En este mismo móvil y navegador tu cartón se recupera solo aunque cierres la pestaña: vuelve por el enlace de invitación y seguirás siendo tú. Tu enlace personal sirve para entrar desde otro móvil; no lo pases a nadie —quien lo abra serás tú—. Para invitar usa el botón 🔗 de arriba, que copia solo el código de sala."));
     host.appendChild(card);
   }
 
@@ -623,7 +690,8 @@
     card.appendChild(grid);
     var off = el("p","offline-note","El ESP32 no está en línea: no se pueden marcar casillas hasta que vuelva la conexión.");
     card.appendChild(off);
-    card.appendChild(el("p","cell-note","Toca una casilla cuando pase. Las de borde dorado forman línea. Vuelve siempre desde este mismo enlace para que el cartón siga siendo tuyo."));
+    card.appendChild(copyLinkButton());
+    card.appendChild(el("p","cell-note","Toca una casilla cuando pase. Las de borde dorado forman línea. En este navegador volverás a tu cartón aunque cierres la pestaña; si cambias de móvil, entra con tu enlace personal y no lo pases a nadie."));
     host.appendChild(card);
   }
 
