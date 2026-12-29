@@ -1070,7 +1070,8 @@
      Tocar en Jugadores una casilla marcada de otro jugador vota que esa
      predicción no ha pasado; tocarla de nuevo retira el voto. La casilla
      muestra «✕ votos/n» con n = jugadores con cartón cerrado, y al llegar
-     a round(n/2)+1 votos la casilla se invalida: se desmarca en el ESP32
+     a la mayoría simple, floor(n/2)+1 votos (con 3 jugadores bastan 2;
+     con 4, hacen falta 3), la casilla se invalida: se desmarca en el ESP32
      con el comando de desmarcar de su dueño, deja de contar para
      progreso/línea/bingo y el Directo anuncia el rechazo. Cada voto viaja
      retenido en votes/<destino>/<casilla>/<votante>, así quien entra tarde
@@ -1085,7 +1086,9 @@
      anuncio de rechazo (p. ej. si el votante decisivo cerró la pestaña).
      El anuncio se publica antes de desmarcar, así que aunque dos páginas
      actuaran a la vez habría un solo anuncio en el Directo. */
-  function voteThreshold(){ return Math.round(players.size / 2) + 1; }
+  /* Mayoría simple de los n jugadores con cartón cerrado:
+     n=3 → 2 votos, n=4 → 3, n=5 → 3, n=6 → 4. */
+  function voteThreshold(){ return Math.floor(players.size / 2) + 1; }
   function voteKey(target, cell, voter){ return target + "|" + cell + "|" + voter; }
   function rejectedKey(target, cell, markSeq){ return target + "|" + cell + "|" + markSeq; }
   function latestMarkSeq(target, cell){
