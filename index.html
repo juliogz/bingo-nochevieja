@@ -181,12 +181,19 @@
   .mini{ position:relative; }
   button.mini{ width:100%; font-family:inherit; cursor:pointer; color:inherit; }
   button.mini.voted{ box-shadow:inset 0 0 0 2px var(--red); }
-  .mini.has-votes, button.cell.has-votes{ padding-top:22px; }
-  .vote-badge{
-    position:absolute; top:3px; right:3px; background:#c93b3b; color:#fff;
-    font-size:10.5px; font-weight:900; padding:2px 6px; border-radius:999px; line-height:1.25;
+  .mini.has-votes, button.cell.has-votes{
+    padding-top:26px; box-shadow:inset 0 0 0 2px var(--red), 0 0 0 1px rgba(255,107,107,.55);
   }
-  button.cell .vote-badge{ top:4px; left:6px; right:auto; font-size:11px; }
+  .vote-badge{
+    position:absolute; top:3px; right:3px; z-index:2; background:#c93b3b; color:#fff;
+    font-size:11.5px; font-weight:900; padding:3px 8px; border-radius:999px; line-height:1.25;
+    border:1.5px solid #ffd2d2; box-shadow:0 2px 8px rgba(0,0,0,.45); white-space:nowrap;
+  }
+  button.cell .vote-badge{ top:5px; left:6px; right:auto; font-size:13px; padding:3px 9px; }
+  .vote-pill{
+    flex:none; background:#c93b3b; color:#fff; border:1.5px solid #ffd2d2;
+    font-size:12px; font-weight:900; padding:3px 8px; border-radius:999px; white-space:nowrap;
+  }
   .vote-warn{
     margin:11px 0 0; padding:9px 11px; border-radius:10px; font-size:13px; font-weight:700;
     background:rgba(255,107,107,.12); border:1px solid rgba(255,107,107,.45);
@@ -254,6 +261,10 @@
     box-shadow:0 14px 34px rgba(0,0,0,.5); cursor:pointer;
   }
   #alertBanner.show{ opacity:1; transform:translate(-50%,0); pointer-events:auto; }
+  #alertBanner.rejected{
+    background:linear-gradient(180deg,#7a1f2b,#571622);
+    border:2px solid var(--red); font-size:15.5px;
+  }
   #alertBanner .a-ic{ font-size:20px; flex:none; }
   #alertBanner .a-tx{ flex:1; word-break:break-word; }
   @media (prefers-reduced-motion: reduce){ #toast, #alertBanner{ transition:none; } }
@@ -568,6 +579,17 @@
     try { if (navigator.vibrate) navigator.vibrate(pattern); } catch(e){}
   }
   function enqueueAlert(a){
+    if (a.kind === "rejected"){
+      /* El rechazo final manda: sustituye a los avisos previos de esa
+         casilla (primer voto, marca) para que el dueño lo vea ya. */
+      alertQueue = alertQueue.filter(function(q){
+        return !((q.kind === "vote" || q.kind === "mark") &&
+                 (q.targetId === a.targetId || q.playerId === a.playerId));
+      });
+      if (alertShowing && (alertShowing.kind === "vote" || alertShowing.kind === "mark") &&
+          (alertShowing.targetId === a.targetId || alertShowing.playerId === a.playerId))
+        dismissAlert(true);
+    }
     if (a.kind === "line" || a.kind === "bingo"){
       /* La línea o el bingo sustituye al aviso de la marca que lo provocó. */
       alertQueue = alertQueue.filter(function(q){
@@ -586,6 +608,7 @@
     alertShowing = a;
     $("alertIcon").textContent = a.icon;
     $("alertText").textContent = a.text;
+    $("alertBanner").classList.toggle("rejected", a.kind === "rejected");
     $("alertBanner").classList.add("show");
     vibrate(a.pattern);
     clearTimeout(alertTimer);
@@ -794,6 +817,13 @@
         b.type = "button";
         b.setAttribute("data-needs-esp","");
         b.setAttribute("aria-pressed", marked ? "true" : "false");
+        if (vc){
+          b.title = "Votos en contra: " + vc + " de " + players.size +
+                    " (con " + voteThreshold() + " se invalida)";
+          b.setAttribute("aria-label", String((me.cells && me.cells[idx]) || "") +
+            ". Marcada. Votos en contra: " + vc + " de " + players.size +
+            "; con " + voteThreshold() + " quedará invalidada. Toca para desmarcarla tú.");
+        }
         b.addEventListener("click", function(){
           var text = String((me.cells && me.cells[idx]) || "");
           if (!marked){
@@ -812,11 +842,17 @@
       })(i);
     }
     card.appendChild(grid);
-    var against = 0;
-    for (var k=0;k<9;k++) if (marks & (1<<k)) against += votesFor(playerId, k).length;
-    if (against){
-      card.appendChild(el("p","vote-warn","✕ Hay votos en contra de tus casillas marcadas: si una llega a " +
-        voteThreshold() + " de " + players.size + " votos, quedará invalidada por votación."));
+    var againstLines = [];
+    for (var k=0;k<9;k++){
+      if (!(marks & (1<<k))) continue;
+      var kv = votesFor(playerId, k).length;
+      if (kv) againstLines.push("✕ «" + String((me.cells && me.cells[k]) || "") +
+        "»: " + kv + "/" + players.size + " votos en contra");
+    }
+    if (againstLines.length){
+      card.appendChild(el("p","vote-warn", againstLines.join(" · ") +
+        ". Con " + voteThreshold() + " de " + players.size +
+        " votos, la casilla quedará invalidada por votación. Tú no puedes votarte; tocarla solo sirve para desmarcarla tú."));
     }
     var off = el("p","offline-note","El ESP32 no está en línea: no se pueden marcar casillas hasta que vuelva la conexión.");
     card.appendChild(off);
@@ -923,6 +959,17 @@
       head.appendChild(main);
       if (n === 9) head.appendChild(el("span","badge bingo","🏆 Bingo"));
       else if (hasLine(marks)) head.appendChild(el("span","badge","🎉 Línea"));
+      /* Votos en contra visibles en la cabecera, también con la fila
+         cerrada y también en tu propia fila. */
+      var againstTotal = 0;
+      for (var vi=0; vi<9; vi++)
+        if (marks & (1<<vi)) againstTotal += votesFor(p.playerId, vi).length;
+      if (againstTotal){
+        var vp = el("span","vote-pill","✕ " + againstTotal);
+        vp.title = againstTotal + (againstTotal === 1 ? " voto" : " votos") +
+                   " en contra de sus casillas marcadas";
+        head.appendChild(vp);
+      }
       head.appendChild(el("span","p-score", n + "/9"));
       if (canView) head.appendChild(el("span","chev", openPlayers.has(p.playerId) ? "▲" : "▼"));
       head.setAttribute("aria-expanded", openPlayers.has(p.playerId) ? "true" : "false");
@@ -962,9 +1009,18 @@
               b.addEventListener("click", function(){ toggleVote(p, idx); });
               grid.appendChild(b);
             } else if (isMe || marked || revealed){
+              /* Tu propia casilla marcada también enseña el contador
+                 «✕ votos/n», aunque no sea un botón: no puedes votarte. */
               var d = el("div","mini" + (marked ? " marked" : (revealed && !isMe ? " revealed" : "")) +
                          (vc ? " has-votes" : ""), text);
-              if (vc) d.appendChild(voteBadge(vc));
+              if (vc){
+                d.appendChild(voteBadge(vc));
+                d.title = "Votos en contra: " + vc + " de " + players.size +
+                          " (con " + voteThreshold() + " se invalida)";
+                d.setAttribute("aria-label", "«" + text + "», marcada" +
+                  (isMe ? " por ti" : "") + ". Votos en contra: " + vc +
+                  " de " + players.size + ".");
+              }
               grid.appendChild(d);
             } else {
               /* Cartón ajeno sin marcar: tapado, no se pinta su texto. */
@@ -1186,10 +1242,10 @@
     if (!vote.ts || Math.abs(Date.now() - vote.ts) > 120000) return;
     var me = myState();
     var text = String((me && me.cells && me.cells[vote.cell]) || "");
-    enqueueAlert({ kind:"vote", playerId:vote.voter, icon:"✕",
+    enqueueAlert({ kind:"vote", playerId:vote.voter, targetId:vote.target, icon:"✕",
       text:"Alguien no se cree tu «" + text + "» (✕ 1/" + players.size +
-           "; con " + voteThreshold() + " votos se invalida)",
-      pattern:[90,50,90], duration:5000 });
+           "; con " + voteThreshold() + " votos se invalida). Mira el contador en tu cartón.",
+      pattern:[90,50,90], duration:4000 });
   }
 
   function storeRejected(rec, live){
@@ -1197,18 +1253,25 @@
     if (!rejected.has(key)) rejected.set(key, rec);
     renderFeed();
     renderPlayers();
-    if (rec.target === playerId && myState()) renderCard();
-    if (live && alertsArmed && !alertedRejections.has(key) &&
-        Math.abs(Date.now() - rec.ts) < 120000){
+    if (rec.target === playerId) renderCard();
+    var isMine = rec.target === playerId;
+    var recent = rec.ts && Math.abs(Date.now() - rec.ts) < 120000;
+    /* Al dueño se le avisa siempre que el rechazo sea reciente, aunque
+       acabe de abrir la página y los avisos aún no estén armados o el
+       anuncio llegue retenido: es su casilla la que ha caído. Al resto
+       solo en directo, para que el historial no vibre al cargar. */
+    if (recent && !alertedRejections.has(key) && (isMine || (live && alertsArmed))){
       alertedRejections.add(key);
-      enqueueAlert({ kind:"rejected", playerId:rec.target, icon:"✕",
-        text:(rec.target === playerId
-          ? "Tu predicción ha sido rechazada por votación (" + rec.votes + "/" + rec.n + "): «" + rec.text + "»"
-          : "La predicción de " + (rec.name || "alguien") + " ha sido rechazada por votación (" +
-            rec.votes + "/" + rec.n + "): «" + rec.text + "»"),
-        pattern:[140,60,140,60,140], duration:6000 });
+      enqueueAlert({ kind:"rejected", playerId:rec.target, targetId:rec.target, icon:"✕",
+        text:(isMine
+          ? "Tu predicción «" + rec.text + "» ha sido rechazada por votación (" +
+            rec.votes + "/" + rec.n + ")"
+          : "La predicción de " + (rec.name || "alguien") + " «" + rec.text +
+            "» ha sido rechazada por votación (" + rec.votes + "/" + rec.n + ")"),
+        pattern:isMine ? [200,80,200,80,400] : [140,60,140,60,140],
+        duration:isMine ? 9000 : 6000 });
     } else {
-      alertedRejections.add(key); // retenido o ya avisado: no vibrar al cargar
+      alertedRejections.add(key); // retenido antiguo o ya avisado: no vibrar al cargar
     }
   }
 
@@ -1335,8 +1398,10 @@
   }
 
   /* Demostración: los jugadores de ejemplo se suman a tu voto (así se ve
-     la invalidación completa) y uno de ellos vota contra tu primera
-     casilla marcada, para ver la insignia y el aviso de dueño. */
+     la invalidación completa) y, contra tu primera casilla marcada,
+     votan los tres escalonados hasta alcanzar la mayoría (3 de 4): así
+     se ve el contador «✕ votos/n» crecer en tu propio cartón y en tu
+     fila de Jugadores, y llega el banner de rechazo al dueño. */
   var DEMO_IDS = ["demo-marta", "demo-leo", "demo-nora"];
   function demoScheduleResponders(target, cell, markSeq){
     DEMO_IDS.filter(function(id){ return id !== target; }).forEach(function(voter, idx){
@@ -1355,20 +1420,28 @@
     });
   }
   function demoVoteAgainstMe(cell, markSeq){
-    setTimeout(function(){
-      if (demoVotedAgainstMe) return;
-      var me = myState();
-      if (!me || !(me.marks & (1 << cell))) return;
-      if (latestMarkSeq(playerId, cell) !== markSeq) return;
-      if (votesFor(playerId, cell).length) return;
-      demoVotedAgainstMe = true;
-      var vote = { target:playerId, cell:cell, voter:"demo-marta",
-                   markSeq:markSeq, ts:Date.now() };
-      votes.set(voteKey(vote.target, vote.cell, vote.voter), vote);
-      renderPlayers();
-      renderCard();
-      maybeAlertFirstVote(vote, 0);
-    }, 1500);
+    if (demoVotedAgainstMe) return;
+    demoVotedAgainstMe = true;
+    DEMO_IDS.forEach(function(voter, idx){
+      setTimeout(function(){
+        var me = myState();
+        if (!me || !(me.marks & (1 << cell))) return; // la desmarcaste: se acabó
+        if (latestMarkSeq(playerId, cell) !== markSeq) return;
+        var key = voteKey(playerId, cell, voter);
+        if (votes.has(key)) return;
+        var countBefore = votesFor(playerId, cell).length;
+        var vote = { target:playerId, cell:cell, voter:voter,
+                     markSeq:markSeq, ts:Date.now() };
+        votes.set(key, vote);
+        openPlayers.add(playerId); // tu fila se abre para que veas el contador
+        renderPlayers();
+        renderCard();
+        if (countBefore === 0) maybeAlertFirstVote(vote, 0);
+        /* Con el tercer voto (3/4, mayoría simple) la casilla cae y el
+           banner de rechazo llega al dueño, igual que en la sala real. */
+        checkInvalidations(rejectedKey(playerId, cell, markSeq));
+      }, 1500 + idx * 2500);
+    });
   }
 
   /* ---------- Reinicio firmado (el código admin nunca sale del móvil) ---------- */
@@ -1585,7 +1658,7 @@
         else if (kind === "votes" && parts.length === 4){
           votes.delete(voteKey(parts[1], Number(parts[2]), parts[3]));
           renderPlayers();
-          if (parts[1] === playerId && myState()) renderCard();
+          if (parts[1] === playerId) renderCard();
         }
         else if (kind === "rejected" && parts.length === 4){
           rejected.delete(rejectedKey(parts[1], Number(parts[2]), Number(parts[3])));
@@ -1621,8 +1694,12 @@
         votes.set(vKey, { target:vTarget, cell:vCell, voter:vVoter,
           markSeq:(msg && msg.markSeq != null) ? Number(msg.markSeq) : -1,
           ts:(msg && msg.ts) ? Number(msg.ts) : 0 });
+        /* Si la casilla votada es tuya, tu fila de Jugadores se abre sola
+           y tu cartón se repinta: el contador «✕ votos/n» se ve igual
+           que lo ven los demás, aunque no puedas votarte. */
+        if (vTarget === playerId && isNewVote) openPlayers.add(playerId);
         renderPlayers();
-        if (vTarget === playerId && myState()) renderCard();
+        if (vTarget === playerId) renderCard();
         if (isNewVote) maybeAlertFirstVote(votes.get(vKey), countBefore);
         checkInvalidations();
       } else if (kind === "rejected" && parts.length === 4 && msg){
