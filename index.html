@@ -178,6 +178,22 @@
     background:repeating-linear-gradient(45deg, rgba(255,255,255,.05) 0 8px, rgba(0,0,0,.22) 8px 16px);
     color:var(--faint); font-size:18px;
   }
+  .mini{ position:relative; }
+  button.mini{ width:100%; font-family:inherit; cursor:pointer; color:inherit; }
+  button.mini.voted{ box-shadow:inset 0 0 0 2px var(--red); }
+  .mini.has-votes, button.cell.has-votes{ padding-top:22px; }
+  .vote-badge{
+    position:absolute; top:3px; right:3px; background:#c93b3b; color:#fff;
+    font-size:10.5px; font-weight:900; padding:2px 6px; border-radius:999px; line-height:1.25;
+  }
+  button.cell .vote-badge{ top:4px; left:6px; right:auto; font-size:11px; }
+  .vote-warn{
+    margin:11px 0 0; padding:9px 11px; border-radius:10px; font-size:13px; font-weight:700;
+    background:rgba(255,107,107,.12); border:1px solid rgba(255,107,107,.45);
+    color:#ffd2d2; text-align:center; line-height:1.45;
+  }
+  .feed-item.rejected{ border-color:rgba(255,107,107,.65); background:rgba(255,107,107,.10); }
+  .feed-item.rejected .tx{ font-weight:800; }
   .mini.revealed{
     border-style:dashed; border-color:rgba(245,197,66,.65);
     background:rgba(245,197,66,.08); color:#ffe9ad;
@@ -470,6 +486,12 @@
   var openPlayers = new Set();
   var revealed = false;      // cartones destapados (final de la noche)
   var alertsArmed = false;   // avisos solo tras la carga inicial de retenidos
+  var votes = new Map();     // "destino|casilla|votante" -> voto ✕
+  var rejected = new Map();  // "destino|casilla|seqMarca" -> anuncio de rechazo
+  var invalidateDue = new Map();       // clave de rechazo -> cuándo invalidar
+  var executingInvalidations = new Set();
+  var alertedRejections = new Set();
+  var demoVotedAgainstMe = false;
   var LINES = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
 
   function myState(){ return players.get(playerId) || null; }
@@ -764,8 +786,11 @@
     for (var i=0;i<9;i++){
       (function(idx){
         var marked = !!(marks & (1<<idx));
-        var b = el("button","cell" + (marked ? " marked" : "") + (inLine[idx] ? " in-line" : ""),
+        var vc = marked ? votesFor(playerId, idx).length : 0;
+        var b = el("button","cell" + (marked ? " marked" : "") + (inLine[idx] ? " in-line" : "") +
+                   (vc ? " has-votes" : ""),
                    String((me.cells && me.cells[idx]) || ""));
+        if (vc) b.appendChild(voteBadge(vc));
         b.type = "button";
         b.setAttribute("data-needs-esp","");
         b.setAttribute("aria-pressed", marked ? "true" : "false");
@@ -787,6 +812,12 @@
       })(i);
     }
     card.appendChild(grid);
+    var against = 0;
+    for (var k=0;k<9;k++) if (marks & (1<<k)) against += votesFor(playerId, k).length;
+    if (against){
+      card.appendChild(el("p","vote-warn","✕ Hay votos en contra de tus casillas marcadas: si una llega a " +
+        voteThreshold() + " de " + players.size + " votos, quedará invalidada por votación."));
+    }
     var off = el("p","offline-note","El ESP32 no está en línea: no se pueden marcar casillas hasta que vuelva la conexión.");
     card.appendChild(off);
     card.appendChild(copyLinkButton());
@@ -804,20 +835,40 @@
       case "line":   return { ic:"🎉", tx:"🎉 " + name + " ha hecho línea", big:true };
       case "bingo":  return { ic:"🏆", tx:"🏆 " + name + " ha completado el cartón", big:true };
       case "reset":  return { ic:"🔄", tx:"Partida reiniciada" };
+      case "rejected": return { ic:"✕", big:true,
+        tx:"✕ La predicción de " + name + " ha sido rechazada por votación (" +
+           (f.votes || "?") + "/" + (f.n || "?") + "): «" + (f.text || "") + "»" };
       default:       return { ic:"•", tx:name + " " + (f.text || f.type || "") };
     }
   }
   function renderFeed(){
     var host = $("tab-feed");
     host.innerHTML = "";
-    var items = Array.from(feed.values()).sort(function(a,b){ return (b.seq||0) - (a.seq||0); });
+    /* El anuncio de rechazo viaja por un canal propio de la página; el
+       «desmarca» que el ESP32 genera al invalidar se oculta para que en
+       el Directo quede un solo anuncio, el de la votación. */
+    var rej = Array.from(rejected.values());
+    var entries = Array.from(feed.values()).filter(function(f){
+      if (f.type !== "unmark") return true;
+      return !rej.some(function(r){
+        return r.target === f.playerId && r.cell === f.cell &&
+               f.ts * 1000 >= r.ts - 5000 && f.ts * 1000 <= r.ts + 60000;
+      });
+    }).map(function(f){ return { f:f, ts:(f.ts || 0) * 1000, seq:f.seq || 0 }; });
+    rej.forEach(function(r){
+      entries.push({ ts:r.ts, seq:0, f:{ type:"rejected", playerId:r.target, cell:r.cell,
+        name:r.name, text:r.text, votes:r.votes, n:r.n, ts:r.ts / 1000 } });
+    });
+    entries.sort(function(a,b){ return (b.ts - a.ts) || (b.seq - a.seq); });
+    var items = entries.map(function(e){ return e.f; });
     if (!items.length){
       host.appendChild(el("div","empty","Todavía no ha pasado nada…\nEn cuanto alguien cierre su cartón o marque una casilla, aparecerá aquí."));
     } else {
       var list = el("div","feed");
       items.forEach(function(f){
         var info = feedText(f);
-        var row = el("div","feed-item" + (info.big ? " big" : ""));
+        var row = el("div","feed-item" + (info.big ? " big" : "") +
+                     (f.type === "rejected" ? " rejected" : ""));
         row.appendChild(el("span","ic", info.ic));
         row.appendChild(el("span","tx", info.tx));
         var tm = "";
@@ -840,11 +891,13 @@
     var me = myState();
     var canView = !!me || revealed;
     if (revealed){
-      host.appendChild(el("p","note","👀 Cartones revelados: ya se ven todas las predicciones, también las que no pasaron (con borde dorado discontinuo)."));
+      host.appendChild(el("p","note","👀 Cartones revelados: ya se ven todas las predicciones, también las que no pasaron (con borde dorado discontinuo)." +
+        (me ? " Aún puedes tocar una casilla marcada de otro para votar ✕ que no ha pasado." : "")));
     } else if (!me && players.size){
       host.appendChild(el("p","note","🔒 Cierra tu cartón para ver lo que llevan marcado los demás. Así nadie copia predicciones."));
     } else if (me && players.size){
-      host.appendChild(el("p","note","🙈 De los demás solo se ven las casillas que ya han marcado; el resto queda tapado hasta que pase. Tu cartón sí se ve entero."));
+      host.appendChild(el("p","note","🙈 De los demás solo se ven las casillas que ya han marcado; el resto queda tapado hasta que pase. Tu cartón sí se ve entero. Si no te crees una casilla marcada, tócala para votar ✕ que no ha pasado: con " +
+        voteThreshold() + " de " + players.size + " votos quedará invalidada."));
     }
     var list = Array.from(players.values()).sort(function(a,b){
       var d = countMarks(b.marks|0) - countMarks(a.marks|0);
@@ -889,17 +942,38 @@
         var grid = el("div","mini-grid");
         var isMe = p.playerId === playerId;
         for (var i=0;i<9;i++){
-          var marked = !!(marks & (1<<i));
-          if (isMe || marked || revealed){
-            grid.appendChild(el("div","mini" + (marked ? " marked" : (revealed && !isMe ? " revealed" : "")),
-                                String((p.cells && p.cells[i]) || "")));
-          } else {
-            /* Cartón ajeno sin marcar: tapado, no se pinta su texto. */
-            var hidden = el("div","mini hidden","?");
-            hidden.setAttribute("aria-label","Casilla aún sin marcar, oculta");
-            hidden.title = "Aún sin marcar";
-            grid.appendChild(hidden);
-          }
+          (function(idx){
+            var marked = !!(marks & (1<<idx));
+            var text = String((p.cells && p.cells[idx]) || "");
+            var vc = marked ? votesFor(p.playerId, idx).length : 0;
+            if (marked && !isMe){
+              /* Casilla marcada de otro: tocarla vota ✕ que no ha pasado;
+                 tocarla de nuevo retira el voto. */
+              var mine = !!myVoteFor(p.playerId, idx);
+              var b = el("button","mini marked" + (mine ? " voted" : "") + (vc ? " has-votes" : ""), text);
+              b.type = "button";
+              b.setAttribute("data-needs-mqtt","");
+              b.setAttribute("aria-pressed", mine ? "true" : "false");
+              b.setAttribute("aria-label","«" + text + "», marcada por " + (p.name || "otro jugador") +
+                ". Votos en contra: " + vc + " de " + players.size +
+                (mine ? ". Toca para retirar tu voto." : ". Toca para votar que no ha pasado."));
+              b.title = mine ? "Retirar tu voto ✕" : "Votar ✕ que esto no ha pasado";
+              if (vc) b.appendChild(voteBadge(vc));
+              b.addEventListener("click", function(){ toggleVote(p, idx); });
+              grid.appendChild(b);
+            } else if (isMe || marked || revealed){
+              var d = el("div","mini" + (marked ? " marked" : (revealed && !isMe ? " revealed" : "")) +
+                         (vc ? " has-votes" : ""), text);
+              if (vc) d.appendChild(voteBadge(vc));
+              grid.appendChild(d);
+            } else {
+              /* Cartón ajeno sin marcar: tapado, no se pinta su texto. */
+              var hidden = el("div","mini hidden","?");
+              hidden.setAttribute("aria-label","Casilla aún sin marcar, oculta");
+              hidden.title = "Aún sin marcar";
+              grid.appendChild(hidden);
+            }
+          })(i);
         }
         pc.appendChild(grid);
         if (!isMe && !revealed && n < 9){
@@ -914,7 +988,7 @@
 
     if (ADMIN){
       var adm = el("div","admin-box");
-      adm.appendChild(el("p","note","🛠️ Administración: revelar destapa en todos los móviles las predicciones sin marcar, para el final de la noche. Reiniciar borra todos los cartones, marcas y el directo para empezar una partida nueva (y vuelve a tapar los cartones)."));
+      adm.appendChild(el("p","note","🛠️ Administración: revelar destapa en todos los móviles las predicciones sin marcar, para el final de la noche. Reiniciar borra todos los cartones, marcas, votos ✕ y el directo para empezar una partida nueva (y vuelve a tapar los cartones)."));
       if (!revealed){
         var vb = el("button","gold-btn","👀 Revelar todos los cartones");
         vb.type = "button"; vb.setAttribute("data-needs-mqtt","");
@@ -991,6 +1065,309 @@
     client.publish(BASE + "/reveal", "", { qos:1, retain:true });
   }
 
+
+  /* ---------- Votación de rechazo ✕ (solo página, sin tocar el ESP32) ----------
+     Tocar en Jugadores una casilla marcada de otro jugador vota que esa
+     predicción no ha pasado; tocarla de nuevo retira el voto. La casilla
+     muestra «✕ votos/n» con n = jugadores con cartón cerrado, y al llegar
+     a round(n/2)+1 votos la casilla se invalida: se desmarca en el ESP32
+     con el comando de desmarcar de su dueño, deja de contar para
+     progreso/línea/bingo y el Directo anuncia el rechazo. Cada voto viaja
+     retenido en votes/<destino>/<casilla>/<votante>, así quien entra tarde
+     ve el recuento; el anuncio va retenido en
+     rejected/<destino>/<casilla>/<seq de la marca>. El voto se ata al seq
+     del evento «mark» del Directo que marcó la casilla: si el dueño la
+     desmarca y la vuelve a marcar, los votos viejos dejan de contar y la
+     votación empieza de cero.
+     Carreras: quien echa el voto decisivo invalida al momento; las demás
+     páginas esperan unos segundos escalonados por jugador y solo actúan
+     si la casilla sigue marcada, el umbral sigue alcanzado y aún no hay
+     anuncio de rechazo (p. ej. si el votante decisivo cerró la pestaña).
+     El anuncio se publica antes de desmarcar, así que aunque dos páginas
+     actuaran a la vez habría un solo anuncio en el Directo. */
+  function voteThreshold(){ return Math.round(players.size / 2) + 1; }
+  function voteKey(target, cell, voter){ return target + "|" + cell + "|" + voter; }
+  function rejectedKey(target, cell, markSeq){ return target + "|" + cell + "|" + markSeq; }
+  function latestMarkSeq(target, cell){
+    var best = null;
+    feed.forEach(function(f){
+      if (f.type === "mark" && f.playerId === target && f.cell === cell &&
+          (best === null || f.seq > best)) best = f.seq;
+    });
+    return best;
+  }
+  function votesFor(target, cell){
+    var p = players.get(target);
+    if (!p || !(p.marks & (1 << cell))) return [];
+    var seq = latestMarkSeq(target, cell);
+    return Array.from(votes.values()).filter(function(v){
+      /* Solo cuentan votos de jugadores con cartón cerrado y nunca del
+         dueño de la casilla: un voto con un identificador inventado no
+         suma aunque llegue por el canal de votos. */
+      return v.target === target && v.cell === cell &&
+             v.voter !== target && players.has(v.voter) &&
+             (seq === null || v.markSeq === seq);
+    });
+  }
+  function myVoteFor(target, cell){
+    return votesFor(target, cell).filter(function(v){ return v.voter === playerId; })[0] || null;
+  }
+  function voteBadge(count){
+    return el("span","vote-badge","✕ " + count + "/" + players.size);
+  }
+  function voteTopic(v){ return BASE + "/votes/" + v.target + "/" + v.cell + "/" + v.voter; }
+  function rejectedTopic(r){ return BASE + "/rejected/" + r.target + "/" + r.cell + "/" + r.markSeq; }
+
+  function toggleVote(p, cell){
+    if (p.playerId === playerId) return;
+    if (!myState()){
+      toast("Cierra primero tu cartón para poder votar ✕ contra una casilla.");
+      return;
+    }
+    if (!DEMO && !mqttConnected){
+      toast("Sin conexión con el intermediario: el voto no llegaría a los demás.");
+      return;
+    }
+    if (!(p.marks & (1 << cell))) return;
+    var markSeq = latestMarkSeq(p.playerId, cell);
+    if (markSeq === null){
+      toast("Espera un segundo a que cargue el directo y vuelve a tocarla.");
+      return;
+    }
+    var text = String((p.cells && p.cells[cell]) || "");
+    var existing = myVoteFor(p.playerId, cell);
+    if (existing){
+      votes.delete(voteKey(existing.target, existing.cell, existing.voter));
+      if (!DEMO){
+        client.publish(voteTopic(existing), "", { qos:1, retain:true }, function(err){
+          if (err){ votes.set(voteKey(existing.target, existing.cell, existing.voter), existing);
+                    renderPlayers(); toast("No se ha podido retirar tu voto. Revisa tu conexión."); }
+        });
+      }
+      renderPlayers();
+      checkInvalidations();
+      toast("↩️ Voto retirado: «" + text + "» vuelve a valer (" +
+            votesFor(p.playerId, cell).length + "/" + players.size + ")");
+      return;
+    }
+    var vote = { target:p.playerId, cell:cell, voter:playerId,
+                 markSeq:markSeq, ts:Date.now() };
+    votes.set(voteKey(vote.target, vote.cell, vote.voter), vote);
+    if (!DEMO){
+      client.publish(voteTopic(vote), JSON.stringify(vote),
+        { qos:1, retain:true }, function(err){
+          if (err && votes.get(voteKey(vote.target, vote.cell, vote.voter)) === vote){
+            votes.delete(voteKey(vote.target, vote.cell, vote.voter));
+            renderPlayers();
+            toast("No se ha podido enviar tu voto. Revisa tu conexión.");
+          }
+        });
+    }
+    renderPlayers();
+    var count = votesFor(p.playerId, cell).length;
+    var decisive = count >= voteThreshold();
+    checkInvalidations(decisive ? rejectedKey(p.playerId, cell, markSeq) : null);
+    if (decisive && !espOnline()){
+      toast("✕ " + count + "/" + players.size + ": «" + text +
+            "» se invalidará en cuanto vuelva el ESP32.");
+    } else if (!decisive){
+      toast("✕ Has votado que «" + text + "» no ha pasado (" + count + "/" +
+            players.size + "; con " + voteThreshold() + " se invalida)");
+    }
+    if (DEMO) demoScheduleResponders(p.playerId, cell, markSeq);
+  }
+
+  function maybeAlertFirstVote(vote, countBefore){
+    if (!alertsArmed || vote.target !== playerId || vote.voter === playerId) return;
+    if (countBefore !== 0) return;
+    if (!vote.ts || Math.abs(Date.now() - vote.ts) > 120000) return;
+    var me = myState();
+    var text = String((me && me.cells && me.cells[vote.cell]) || "");
+    enqueueAlert({ kind:"vote", playerId:vote.voter, icon:"✕",
+      text:"Alguien no se cree tu «" + text + "» (✕ 1/" + players.size +
+           "; con " + voteThreshold() + " votos se invalida)",
+      pattern:[90,50,90], duration:5000 });
+  }
+
+  function storeRejected(rec, live){
+    var key = rejectedKey(rec.target, rec.cell, rec.markSeq);
+    if (!rejected.has(key)) rejected.set(key, rec);
+    renderFeed();
+    renderPlayers();
+    if (rec.target === playerId && myState()) renderCard();
+    if (live && alertsArmed && !alertedRejections.has(key) &&
+        Math.abs(Date.now() - rec.ts) < 120000){
+      alertedRejections.add(key);
+      enqueueAlert({ kind:"rejected", playerId:rec.target, icon:"✕",
+        text:(rec.target === playerId
+          ? "Tu predicción ha sido rechazada por votación (" + rec.votes + "/" + rec.n + "): «" + rec.text + "»"
+          : "La predicción de " + (rec.name || "alguien") + " ha sido rechazada por votación (" +
+            rec.votes + "/" + rec.n + "): «" + rec.text + "»"),
+        pattern:[140,60,140,60,140], duration:6000 });
+    } else {
+      alertedRejections.add(key); // retenido o ya avisado: no vibrar al cargar
+    }
+  }
+
+  function clearVotesFor(target, cell, markSeq){
+    Array.from(votes.values()).forEach(function(v){
+      if (v.target !== target || v.cell !== cell || v.markSeq !== markSeq) return;
+      votes.delete(voteKey(v.target, v.cell, v.voter));
+      if (!DEMO && client && mqttConnected)
+        client.publish(voteTopic(v), "", { qos:1, retain:true });
+    });
+    renderPlayers();
+    if (target === playerId && myState()) renderCard();
+  }
+
+  /* Al reiniciar, la página de administración limpia los retenidos de
+     votos y anuncios para que la partida nueva empiece sin ellos. */
+  function clearVotesRetained(){
+    if (DEMO || !ADMIN || !client || !mqttConnected) return;
+    votes.forEach(function(v){ client.publish(voteTopic(v), "", { qos:1, retain:true }); });
+    rejected.forEach(function(r){ client.publish(rejectedTopic(r), "", { qos:1, retain:true }); });
+  }
+
+  /* Votos de una marca que ya no es la vigente (desmarcada a mano o
+     vuelta a marcar): dejan de contar al instante y su retenido se limpia
+     con un margen, por si el voto llegó antes que el estado a esta página. */
+  function cleanupStaleVotes(){
+    var changed = false;
+    Array.from(votes.entries()).forEach(function(pair){
+      var key = pair[0], v = pair[1];
+      if (votes.get(key) !== v) return;
+      if (v.ts && Date.now() - v.ts < 15000) return;
+      var p = players.get(v.target);
+      if (!p) return;
+      var stale = !(p.marks & (1 << v.cell));
+      if (!stale){
+        var seq = latestMarkSeq(v.target, v.cell);
+        stale = seq !== null && v.markSeq !== seq;
+      }
+      if (!stale) return;
+      votes.delete(key);
+      changed = true;
+      if (!DEMO && client && mqttConnected)
+        client.publish(voteTopic(v), "", { qos:1, retain:true });
+    });
+    if (changed){
+      renderPlayers();
+      if (myState()) renderCard();
+    }
+  }
+
+  function checkInvalidations(forceKey){
+    var active = new Set();
+    players.forEach(function(p){
+      for (var cell=0; cell<9; cell++){
+        if (!(p.marks & (1 << cell))) continue;
+        var count = votesFor(p.playerId, cell).length;
+        if (count < voteThreshold()) continue;
+        var seq = latestMarkSeq(p.playerId, cell);
+        if (seq === null) continue;
+        var key = rejectedKey(p.playerId, cell, seq);
+        if (rejected.has(key) || executingInvalidations.has(key)) continue;
+        active.add(key);
+        if (forceKey === key){
+          invalidateDue.set(key, Date.now()); // voto decisivo: invalida quien lo echó
+        } else if (!invalidateDue.has(key)){
+          /* Respaldo escalonado por jugador, por si el votante decisivo
+             desaparece: la primera página que llegue actúa y las demás
+             ven el anuncio o la casilla ya desmarcada antes de su turno. */
+          var ids = Array.from(players.keys()).sort();
+          var rank = ids.indexOf(playerId);
+          if (rank < 0) rank = ids.length;
+          invalidateDue.set(key, Date.now() + 4500 + rank * 1200);
+        }
+      }
+    });
+    Array.from(invalidateDue.keys()).forEach(function(key){
+      if (!active.has(key)) invalidateDue.delete(key);
+    });
+    if (!espOnline() || (!DEMO && !mqttConnected)) return;
+    Array.from(invalidateDue.entries()).forEach(function(pair){
+      if (pair[1] > Date.now()) return;
+      var parts = pair[0].split("|");
+      var target = players.get(parts[0]);
+      if (!target) return;
+      var cell = Number(parts[1]), seq = Number(parts[2]);
+      if (!(target.marks & (1 << cell))) return;
+      executeInvalidation(target, cell, seq, votesFor(parts[0], cell).length);
+    });
+  }
+  setInterval(function(){ checkInvalidations(); cleanupStaleVotes(); }, 2000);
+
+  function executeInvalidation(p, cell, markSeq, count){
+    var key = rejectedKey(p.playerId, cell, markSeq);
+    if (executingInvalidations.has(key) || rejected.has(key)) return;
+    executingInvalidations.add(key);
+    invalidateDue.delete(key);
+    var rec = { target:p.playerId, cell:cell, markSeq:markSeq, ts:Date.now(),
+                name:p.name || "", text:String((p.cells && p.cells[cell]) || ""),
+                votes:count, n:players.size, by:playerId };
+    if (!DEMO){
+      client.publish(rejectedTopic(rec), JSON.stringify(rec), { qos:1, retain:true });
+    }
+    storeRejected(rec, true); // el anuncio va primero: un solo anuncio aunque haya carrera
+    sendCmd({ type:"unmark", cell:cell }, "invalidar la casilla",
+      { asPlayer:p.playerId, silent:true, onAck:function(ok){
+        executingInvalidations.delete(key);
+        var now = players.get(p.playerId);
+        var stillMarked = !!(now && (now.marks & (1 << cell)));
+        if (ok || !stillMarked){
+          clearVotesFor(p.playerId, cell, markSeq);
+        } else {
+          /* El ESP32 no desmarcó: se retira el anuncio, los votos se
+             quedan y se reintenta en unos segundos. */
+          if (!DEMO && client && mqttConnected)
+            client.publish(rejectedTopic(rec), "", { qos:1, retain:true });
+          rejected.delete(key);
+          alertedRejections.delete(key);
+          invalidateDue.set(key, Date.now() + 8000);
+          renderFeed();
+          renderPlayers();
+          toast("⚠️ No se ha podido invalidar «" + rec.text + "» en el ESP32; se reintentará.");
+        }
+      }});
+  }
+
+  /* Demostración: los jugadores de ejemplo se suman a tu voto (así se ve
+     la invalidación completa) y uno de ellos vota contra tu primera
+     casilla marcada, para ver la insignia y el aviso de dueño. */
+  var DEMO_IDS = ["demo-marta", "demo-leo", "demo-nora"];
+  function demoScheduleResponders(target, cell, markSeq){
+    DEMO_IDS.filter(function(id){ return id !== target; }).forEach(function(voter, idx){
+      setTimeout(function(){
+        if (!myVoteFor(target, cell)) return; // retiraste tu voto: no te siguen
+        var p = players.get(target);
+        if (!p || !(p.marks & (1 << cell))) return;
+        if (latestMarkSeq(target, cell) !== markSeq) return;
+        var key = voteKey(target, cell, voter);
+        if (votes.has(key)) return;
+        votes.set(key, { target:target, cell:cell, voter:voter,
+                         markSeq:markSeq, ts:Date.now() });
+        renderPlayers();
+        checkInvalidations(rejectedKey(target, cell, markSeq));
+      }, 800 + idx * 800);
+    });
+  }
+  function demoVoteAgainstMe(cell, markSeq){
+    setTimeout(function(){
+      if (demoVotedAgainstMe) return;
+      var me = myState();
+      if (!me || !(me.marks & (1 << cell))) return;
+      if (latestMarkSeq(playerId, cell) !== markSeq) return;
+      if (votesFor(playerId, cell).length) return;
+      demoVotedAgainstMe = true;
+      var vote = { target:playerId, cell:cell, voter:"demo-marta",
+                   markSeq:markSeq, ts:Date.now() };
+      votes.set(voteKey(vote.target, vote.cell, vote.voter), vote);
+      renderPlayers();
+      renderCard();
+      maybeAlertFirstVote(vote, 0);
+    }, 1500);
+  }
+
   /* ---------- Reinicio firmado (el código admin nunca sale del móvil) ---------- */
   function requestReset(){
     if (DEMO){
@@ -1027,30 +1404,39 @@
 
   /* ---------- Órdenes ---------- */
   var pending = new Map(); // reqId -> {timer, label}
-  function sendCmd(cmd, label){
+  function sendCmd(cmd, label, opts){
+    opts = opts || {};
     if (!espOnline()){
-      toast(DEMO ? "Ahora mismo no se puede." : "El ESP32 no está en línea, inténtalo cuando vuelva.");
+      if (!opts.silent)
+        toast(DEMO ? "Ahora mismo no se puede." : "El ESP32 no está en línea, inténtalo cuando vuelva.");
+      if (opts.onAck) opts.onAck(false);
       return;
     }
-    cmd.playerId = playerId;
+    cmd.playerId = opts.asPlayer || playerId;
     cmd.reqId = newId();
     cmd.ts = Date.now();
     sending = true; renderStatus();
     if (DEMO){
-      setTimeout(function(){ demoHandle(cmd); sending = false; renderStatus(); }, 250);
+      setTimeout(function(){
+        demoHandle(cmd); sending = false; renderStatus();
+        if (opts.onAck) opts.onAck(true);
+      }, 250);
       return;
     }
     var timer = setTimeout(function(){
       pending.delete(cmd.reqId);
       sending = false; renderStatus();
-      toast("⚠️ El ESP32 no ha respondido al " + label + ". Comprueba que sigue enchufado y con wifi.");
+      if (!opts.silent)
+        toast("⚠️ El ESP32 no ha respondido al " + label + ". Comprueba que sigue enchufado y con wifi.");
+      if (opts.onAck) opts.onAck(false);
     }, 9000);
-    pending.set(cmd.reqId, { timer:timer, label:label });
+    pending.set(cmd.reqId, { timer:timer, label:label, silent:!!opts.silent, onAck:opts.onAck });
     client.publish(BASE + "/cmd", JSON.stringify(cmd), { qos:1 }, function(err){
       if (err){
         clearTimeout(timer); pending.delete(cmd.reqId);
         sending = false; renderStatus();
-        toast("No se pudo enviar la orden. Revisa tu conexión.");
+        if (!opts.silent) toast("No se pudo enviar la orden. Revisa tu conexión.");
+        if (opts.onAck) opts.onAck(false);
       }
     });
   }
@@ -1059,13 +1445,18 @@
     if (!p) return;
     clearTimeout(p.timer); pending.delete(ack.reqId);
     sending = false; renderStatus();
-    if (ack.ok === false){
+    if (ack.ok === false && !p.silent){
       toast("El ESP32 ha rechazado la orden" + (ack.error ? ": " + ack.error : "."));
     }
+    if (p.onAck) p.onAck(ack.ok !== false);
   }
 
   function applyReset(){
+    clearVotesRetained(); // solo actúa en la página de administración
     players.clear(); feed.clear(); openPlayers.clear();
+    votes.clear(); rejected.clear(); invalidateDue.clear();
+    executingInvalidations.clear(); alertedRejections.clear();
+    demoVotedAgainstMe = false;
     revealed = false;
     clearRevealRetained(); // por si el reinicio llegó sin pasar por el botón
     draft.cells = ["","","","","","","","",""];
@@ -1081,6 +1472,7 @@
     feed.set(demoSeq, { seq:demoSeq, type:type, playerId:pid, name:name,
                         text:text || "", cell:(cell == null ? -1 : cell),
                         ts:Math.floor(Date.now()/1000) - (agoSec || 0) });
+    return demoSeq;
   }
   function demoSeed(){
     var marta = { playerId:"demo-marta", name:"Marta (ejemplo)", marks:(1<<0)|(1<<1)|(1<<2)|(1<<4),
@@ -1091,17 +1483,28 @@
       cells:["Alguien llegará tarde","Pajarita torcida en alguna foto","Se acabará el hielo",
              "Karaoke improvisado","Alguien perderá el móvil","Cotillón en el suelo",
              "Discusión por la playlist","Alguien se quitará los zapatos","Chocolate con churros al amanecer"] };
+    var nora = { playerId:"demo-nora", name:"Nora (ejemplo)", marks:(1<<4),
+      cells:["Alguien brindará con agua","Se oirá un villancico a destiempo","Alguien perderá un guante",
+             "Habrá foto con gorro de Papá Noel","Alguien pedirá la cuenta antes de tiempo","Se caerá el árbol de alguien en una foto",
+             "Alguien se quedará sin batería","Confeti en la copa de alguien","Alguien desayunará roscón"] };
     players.set(marta.playerId, marta);
     players.set(leo.playerId, leo);
+    players.set(nora.playerId, nora);
     demoFeed("join", marta.playerId, marta.name, "", null, 1800);
     demoFeed("join", leo.playerId, leo.name, "", null, 1500);
+    demoFeed("join", nora.playerId, nora.name, "", null, 1200);
     demoFeed("mark", marta.playerId, marta.name, marta.cells[0], 0, 900);
     demoFeed("mark", leo.playerId, leo.name, leo.cells[5], 5, 700);
+    demoFeed("mark", nora.playerId, nora.name, nora.cells[4], 4, 500);
     demoFeed("mark", marta.playerId, marta.name, marta.cells[1], 1, 420);
     demoFeed("mark", marta.playerId, marta.name, marta.cells[2], 2, 240);
     demoFeed("line", marta.playerId, marta.name, "", null, 240);
-    demoFeed("mark", leo.playerId, leo.name, leo.cells[8], 8, 120);
+    var leoCell8Seq = demoFeed("mark", leo.playerId, leo.name, leo.cells[8], 8, 120);
     demoFeed("mark", marta.playerId, marta.name, marta.cells[4], 4, 60);
+    /* Un voto ✕ de ejemplo ya echado, para ver la insignia al entrar. */
+    votes.set(voteKey(leo.playerId, 8, marta.playerId),
+      { target:leo.playerId, cell:8, voter:marta.playerId,
+        markSeq:leoCell8Seq, ts:Date.now() - 60000 });
   }
   function demoHandle(cmd){
     var me = myState();
@@ -1110,16 +1513,20 @@
                               marks:0, closedAt:Math.floor(Date.now()/1000) });
       demoFeed("join", playerId, cmd.name, "", null, 0);
       renderAll(); toast("🃏 Cartón cerrado. ¡A esperar que pase todo!");
-    } else if ((cmd.type === "mark" || cmd.type === "unmark") && me){
-      var before = me.marks | 0;
-      if (cmd.type === "mark") me.marks = before | (1 << cmd.cell);
-      else me.marks = before & ~(1 << cmd.cell);
-      demoFeed(cmd.type, playerId, me.name, me.cells[cmd.cell], cmd.cell, 0);
+    } else if (cmd.type === "mark" || cmd.type === "unmark"){
+      var targetP = players.get(cmd.playerId) || me;
+      if (!targetP) return;
+      var before = targetP.marks | 0;
+      if (cmd.type === "mark") targetP.marks = before | (1 << cmd.cell);
+      else targetP.marks = before & ~(1 << cmd.cell);
+      var seq = demoFeed(cmd.type, cmd.playerId, targetP.name,
+                         targetP.cells[cmd.cell], cmd.cell, 0);
       if (cmd.type === "mark"){
-        if (countMarks(me.marks) === 9 && countMarks(before) < 9)
-          demoFeed("bingo", playerId, me.name, "", null, 0);
-        else if (hasLine(me.marks) && !hasLine(before))
-          demoFeed("line", playerId, me.name, "", null, 0);
+        if (countMarks(targetP.marks) === 9 && countMarks(before) < 9)
+          demoFeed("bingo", cmd.playerId, targetP.name, "", null, 0);
+        else if (hasLine(targetP.marks) && !hasLine(before))
+          demoFeed("line", cmd.playerId, targetP.name, "", null, 0);
+        if (cmd.playerId === playerId) demoVoteAgainstMe(cmd.cell, seq);
       }
       renderAll();
     } else if (cmd.type === "reset"){
@@ -1148,7 +1555,8 @@
       mqttConnected = true;
       client.subscribe([
         BASE + "/state/+", BASE + "/feed/+", BASE + "/presence",
-        BASE + "/event", BASE + "/reveal", BASE + "/ack/" + playerId
+        BASE + "/event", BASE + "/reveal", BASE + "/ack/+",
+        BASE + "/votes/+/+/+", BASE + "/rejected/+/+/+"
       ], { qos:1 });
       if (firstConnect){
         firstConnect = false;
@@ -1171,21 +1579,60 @@
         else if (kind === "feed"){ feed.delete(Number(key)); renderFeed(); }
         else if (kind === "presence"){ presence = null; lastNonce = null; renderStatus(); }
         else if (kind === "reveal"){ setRevealed(false, false); }
+        else if (kind === "votes" && parts.length === 4){
+          votes.delete(voteKey(parts[1], Number(parts[2]), parts[3]));
+          renderPlayers();
+          if (parts[1] === playerId && myState()) renderCard();
+        }
+        else if (kind === "rejected" && parts.length === 4){
+          rejected.delete(rejectedKey(parts[1], Number(parts[2]), Number(parts[3])));
+          renderFeed(); renderPlayers();
+        }
         return;
       }
       var msg;
       try { msg = JSON.parse(raw); } catch(e){ return; }
       if (kind === "state" && msg && msg.playerId){
         players.set(msg.playerId, msg);
-        if (msg.playerId === playerId) renderCard();
+        if (msg.playerId === playerId || myState()) renderCard();
         renderPlayers();
+        checkInvalidations();
       } else if (kind === "feed" && msg){
         var seq = (msg.seq != null) ? Number(msg.seq) : Number(key);
         msg.seq = seq;
         var isNew = !feed.has(seq);
         feed.set(seq, msg);
         renderFeed();
+        renderPlayers();
+        if (myState()) renderCard();
         maybeAlertFeed(msg, isNew);
+        checkInvalidations();
+      } else if (kind === "votes" && parts.length === 4){
+        var vTarget = parts[1], vCell = Number(parts[2]), vVoter = parts[3];
+        if (!/^[A-Za-z0-9-]{8,64}$/.test(vTarget) ||
+            !/^[A-Za-z0-9-]{8,64}$/.test(vVoter) ||
+            !(vCell >= 0 && vCell <= 8)) return;
+        var vKey = voteKey(vTarget, vCell, vVoter);
+        var isNewVote = !votes.has(vKey);
+        var countBefore = votesFor(vTarget, vCell).length;
+        votes.set(vKey, { target:vTarget, cell:vCell, voter:vVoter,
+          markSeq:(msg && msg.markSeq != null) ? Number(msg.markSeq) : -1,
+          ts:(msg && msg.ts) ? Number(msg.ts) : 0 });
+        renderPlayers();
+        if (vTarget === playerId && myState()) renderCard();
+        if (isNewVote) maybeAlertFirstVote(votes.get(vKey), countBefore);
+        checkInvalidations();
+      } else if (kind === "rejected" && parts.length === 4 && msg){
+        var rTarget = parts[1], rCell = Number(parts[2]), rSeq = Number(parts[3]);
+        if (!/^[A-Za-z0-9-]{8,64}$/.test(rTarget) ||
+            !(rCell >= 0 && rCell <= 8)) return;
+        storeRejected({ target:rTarget, cell:rCell, markSeq:rSeq,
+          ts:Number(msg.ts) || 0, name:String(msg.name || "").slice(0,24),
+          text:String(msg.text || "").slice(0,60),
+          votes:Number(msg.votes) || 0, n:Number(msg.n) || 0,
+          by:String(msg.by || "") },
+          alertsArmed && msg.ts && Math.abs(Date.now() - Number(msg.ts)) < 120000);
+        checkInvalidations();
       } else if (kind === "reveal" && msg){
         /* Banner y vibración solo si la revelación acaba de ocurrir;
            quien entra tarde ve el aviso fijo en Jugadores. */
@@ -1196,6 +1643,7 @@
         presence = msg;
         if (msg && typeof msg.nonce === "string" && msg.nonce) lastNonce = msg.nonce;
         renderStatus();
+        checkInvalidations(); // si el ESP32 acaba de volver, invalida lo pendiente
       } else if (kind === "event" && msg && msg.type === "reset"){
         applyReset();
       } else if (kind === "ack"){
@@ -1212,7 +1660,7 @@
   $("app").hidden = false;
   if (DEMO){
     document.body.classList.add("demo");
-    presence = { online:true, ts:0, players:2 };
+    presence = { online:true, ts:0, players:3 };
     demoSeed();
     alertsArmed = true; // el historial de ejemplo ya está cargado, sin avisos
   }
