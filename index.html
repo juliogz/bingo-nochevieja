@@ -174,6 +174,11 @@
     display:flex; align-items:center; justify-content:center; text-align:center; word-break:break-word;
   }
   .mini.marked{ background:var(--green-dark); border-color:#2ee06f; color:#eafff2; }
+  .mini.hidden{
+    background:repeating-linear-gradient(45deg, rgba(255,255,255,.05) 0 8px, rgba(0,0,0,.22) 8px 16px);
+    color:var(--faint); font-size:18px;
+  }
+  .player-hidden-note{ margin:8px 1px 0; color:var(--faint); font-size:12px; line-height:1.4; text-align:center; }
   .note{ color:var(--muted); font-size:13px; line-height:1.5; margin:0 0 11px; }
   .admin-box{ margin-top:16px; padding-top:13px; border-top:1px dashed var(--line); }
   .admin-box .note{ margin-bottom:0; }
@@ -740,7 +745,9 @@
     host.innerHTML = "";
     var me = myState();
     if (!me && players.size){
-      host.appendChild(el("p","note","🔒 Los cartones de los demás se pueden ver cuando cierres el tuyo. Así nadie copia predicciones."));
+      host.appendChild(el("p","note","🔒 Cierra tu cartón para ver lo que llevan marcado los demás. Así nadie copia predicciones."));
+    } else if (me && players.size){
+      host.appendChild(el("p","note","🙈 De los demás solo se ven las casillas que ya han marcado; el resto queda tapado hasta que pase. Tu cartón sí se ve entero."));
     }
     var list = Array.from(players.values()).sort(function(a,b){
       var d = countMarks(b.marks|0) - countMarks(a.marks|0);
@@ -771,7 +778,7 @@
       head.setAttribute("aria-expanded", openPlayers.has(p.playerId) ? "true" : "false");
       head.addEventListener("click", function(){
         if (!myState()){
-          toast("Cierra primero tu cartón para ver los de los demás 🔒");
+          toast("Cierra primero tu cartón para ver lo que llevan marcado los demás 🔒");
           return;
         }
         if (openPlayers.has(p.playerId)) openPlayers.delete(p.playerId);
@@ -783,11 +790,26 @@
       if (me){
         var pc = el("div","player-card");
         var grid = el("div","mini-grid");
+        var isMe = p.playerId === playerId;
         for (var i=0;i<9;i++){
-          grid.appendChild(el("div","mini" + ((marks & (1<<i)) ? " marked" : ""),
-                              String((p.cells && p.cells[i]) || "")));
+          var marked = !!(marks & (1<<i));
+          if (isMe || marked){
+            grid.appendChild(el("div","mini" + (marked ? " marked" : ""),
+                                String((p.cells && p.cells[i]) || "")));
+          } else {
+            /* Cartón ajeno sin marcar: tapado, no se pinta su texto. */
+            var hidden = el("div","mini hidden","?");
+            hidden.setAttribute("aria-label","Casilla aún sin marcar, oculta");
+            hidden.title = "Aún sin marcar";
+            grid.appendChild(hidden);
+          }
         }
         pc.appendChild(grid);
+        if (!isMe && n < 9){
+          pc.appendChild(el("p","player-hidden-note",
+            n === 0 ? "Todavía no ha marcado ninguna: todo tapado 🙈"
+                    : "Las casillas con ? se desvelan cuando las marque."));
+        }
         box.appendChild(pc);
       }
       host.appendChild(box);
